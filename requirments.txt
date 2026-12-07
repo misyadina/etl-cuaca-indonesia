@@ -1,0 +1,4 @@
+requests
+pandas
+prefect
+pyarrow (anggota 3)
