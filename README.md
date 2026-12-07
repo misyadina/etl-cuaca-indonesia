@@ -2,7 +2,7 @@
 
 Proyek ini mengimplementasikan pipeline **ETL (Extract, Transform, Load)** yang diorkestrasi menggunakan **Prefect** untuk mengumpulkan, membersihkan, mengagregasi, dan menjadwalkan pemrosesan data cuaca historis dari lima kota besar di Indonesia (Jakarta, Bandung, Surabaya, Medan, dan Makassar).
 
-## 📊 Sumber Dataset
+## Sumber Dataset
 * **Penyedia Data:** [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs)
 * **Endpoint:** `https://archive-api.open-meteo.com/v1/archive`
 * **Rentang Waktu:** 1 Juni 2026 – 30 November 2026 (Zona Waktu: `Asia/Jakarta`)
@@ -13,7 +13,7 @@ Proyek ini mengimplementasikan pipeline **ETL (Extract, Transform, Load)** yang 
   * `wind_speed_10m`: Kecepatan angin pada ketinggian 10 meter (km/jam)
   * `weather_code`: Kode kondisi cuaca standar WMO
 
-## 📁 Struktur Direktori Repository
+## Struktur Direktori Repository
 
 ```text
 etl-cuaca-indonesia/
