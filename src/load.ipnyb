@@ -5,17 +5,23 @@ import pandas as pd
 import numpy as np
 
 
-# Lokasi penyimpanan hasil Load
+# Lokasi penyimpanan data
 BASE_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = BASE_DIR / "data" / "processed"
 
+
+# Kolom yang dibutuhkan dari hasil Transform
 REQUIRED_COLUMNS = [
     "city",
     "time",
+    "date",
+    "year",
+    "month",
     "temperature_2m",
     "relative_humidity_2m",
     "precipitation",
     "wind_speed_10m",
+    "is_raining",
 ]
 
 NUMERIC_COLUMNS = [
@@ -23,6 +29,7 @@ NUMERIC_COLUMNS = [
     "relative_humidity_2m",
     "precipitation",
     "wind_speed_10m",
+    "is_raining",
 ]
 
 
@@ -41,32 +48,54 @@ def validate_output(df):
             f"Kolom tidak ditemukan: {missing_columns}"
         )
 
-    if df[REQUIRED_COLUMNS].isnull().any().any():
+    if df.isnull().any().any():
         raise ValueError(
-            "Masih terdapat missing value pada kolom wajib."
+            "Masih terdapat missing value pada data."
         )
 
     if df.duplicated(subset=["city", "time"]).any():
         raise ValueError(
-            "Masih terdapat data duplikat kota dan waktu."
+            "Masih terdapat duplikat kota dan waktu."
         )
 
-    if not np.isfinite(df[NUMERIC_COLUMNS].to_numpy()).all():
-        raise ValueError("Terdapat nilai numerik tidak valid.")
+    if not np.isfinite(
+        df[NUMERIC_COLUMNS].to_numpy(dtype=float)
+    ).all():
+        raise ValueError(
+            "Terdapat nilai numerik tidak valid."
+        )
 
     if not df["relative_humidity_2m"].between(0, 100).all():
-        raise ValueError("Nilai kelembapan tidak valid.")
+        raise ValueError(
+            "Nilai kelembapan tidak valid."
+        )
 
     if (df["precipitation"] < 0).any():
-        raise ValueError("Curah hujan tidak boleh negatif.")
+        raise ValueError(
+            "Curah hujan tidak boleh negatif."
+        )
 
     if (df["wind_speed_10m"] < 0).any():
-        raise ValueError("Kecepatan angin tidak boleh negatif.")
+        raise ValueError(
+            "Kecepatan angin tidak boleh negatif."
+        )
+
+    if not df["is_raining"].isin([0, 1]).all():
+        raise ValueError(
+            "Indikator hujan tidak valid."
+        )
+
+    if not (
+        df["is_raining"] == df["precipitation"].gt(0).astype(int)
+    ).all():
+        raise ValueError(
+            "Indikator hujan tidak sesuai dengan curah hujan."
+        )
 
     print("Validasi kualitas data berhasil.")
 
 
-# 2. Fungsi agregasi statistik
+# 2. Fungsi agregasi statistik cuaca
 def aggregate_weather(df, group_columns):
     return (
         df.groupby(group_columns, as_index=False)
@@ -77,6 +106,7 @@ def aggregate_weather(df, group_columns):
             avg_humidity=("relative_humidity_2m", "mean"),
             total_precipitation=("precipitation", "sum"),
             avg_wind_speed=("wind_speed_10m", "mean"),
+            total_rainy_hours=("is_raining", "sum"),
             total_records=("temperature_2m", "size"),
         )
     )
@@ -84,26 +114,26 @@ def aggregate_weather(df, group_columns):
 
 # 3. Agregasi harian
 def aggregate_daily(df):
-    data = df.copy()
-    data["date"] = data["time"].dt.strftime("%Y-%m-%d")
-
-    return aggregate_weather(data, ["city", "date"])
+    return aggregate_weather(
+        df, ["city", "date"]
+    )
 
 
 # 4. Agregasi bulanan
 def aggregate_monthly(df):
-    data = df.copy()
-    data["month"] = data["time"].dt.strftime("%Y-%m")
-
-    return aggregate_weather(data, ["city", "month"])
+    return aggregate_weather(
+        df, ["city", "year", "month"]
+    )
 
 
 # 5. Agregasi berdasarkan kota
 def aggregate_by_city(df):
-    return aggregate_weather(df, ["city"])
+    return aggregate_weather(
+        df, ["city"]
+    )
 
 
-# 6. Pengecekan konsistensi agregasi
+# 6. Validasi konsistensi hasil agregasi
 def validate_aggregation(df, aggregated):
     if aggregated["total_records"].sum() != len(df):
         raise ValueError(
@@ -118,6 +148,14 @@ def validate_aggregation(df, aggregated):
             "Total curah hujan hasil agregasi tidak sesuai."
         )
 
+    if (
+        aggregated["total_rainy_hours"].sum()
+        != df["is_raining"].sum()
+    ):
+        raise ValueError(
+            "Jumlah jam hujan hasil agregasi tidak sesuai."
+        )
+
     if set(df["city"]) != set(aggregated["city"]):
         raise ValueError(
             "Terdapat kota yang hilang setelah agregasi."
@@ -128,29 +166,45 @@ def validate_aggregation(df, aggregated):
 def load_data(df, output_dir=OUTPUT_DIR):
     df = df.copy()
 
-    # Membuat folder output jika belum tersedia
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Memastikan tipe data sesuai
+    # Memeriksa kelengkapan kolom
     for col in REQUIRED_COLUMNS:
         if col not in df.columns:
-            raise ValueError(f"Kolom {col} tidak ditemukan.")
+            raise ValueError(
+                f"Kolom {col} tidak ditemukan."
+            )
 
-    df["time"] = pd.to_datetime(df["time"], errors="raise")
+    # Memastikan tipe data sesuai
+    df["time"] = pd.to_datetime(
+        df["time"], errors="raise"
+    )
 
     for col in NUMERIC_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="raise")
+        df[col] = pd.to_numeric(
+            df[col], errors="raise"
+        )
 
-    # Validasi data hasil transform
+    # Memastikan kolom waktu konsisten
+    df["date"] = df["time"].dt.date
+    df["year"] = df["time"].dt.year
+    df["month"] = df["time"].dt.month
+
+    # Validasi data hasil Transform
     validate_output(df)
+
+    # Mengurutkan data berdasarkan kota dan waktu
+    df = df.sort_values(
+        ["city", "time"]
+    ).reset_index(drop=True)
 
     # Membuat tabel agregasi
     daily = aggregate_daily(df)
     monthly = aggregate_monthly(df)
     city_summary = aggregate_by_city(df)
 
-    # Memeriksa kualitas hasil agregasi
+    # Validasi hasil agregasi
     for result in [daily, monthly, city_summary]:
         validate_aggregation(df, result)
 
@@ -164,16 +218,27 @@ def load_data(df, output_dir=OUTPUT_DIR):
 
     saved_files = {}
 
-    # Menyimpan dan memeriksa kembali file CSV
+    # Menyimpan dan memeriksa file CSV
     for filename, data in outputs.items():
         file_path = output_dir / filename
+
         data.to_csv(file_path, index=False)
 
         saved_data = pd.read_csv(file_path)
 
         if len(saved_data) != len(data):
             raise ValueError(
-                f"Jumlah baris file {filename} tidak sesuai."
+                f"Jumlah baris {filename} tidak sesuai."
+            )
+
+        if list(saved_data.columns) != list(data.columns):
+            raise ValueError(
+                f"Kolom file {filename} tidak sesuai."
+            )
+
+        if saved_data.isnull().any().any():
+            raise ValueError(
+                f"Terdapat missing value pada {filename}."
             )
 
         saved_files[filename] = str(file_path)
@@ -183,9 +248,32 @@ def load_data(df, output_dir=OUTPUT_DIR):
             f"{len(data)} baris."
         )
 
-    print("\nProses Load dan agregasi berhasil.")
-    print(f"Jumlah data bersih: {len(df)}")
-    print(f"Jumlah kota: {df['city'].nunique()}")
-    print(f"Lokasi output: {output_dir}")
+    # Ringkasan kualitas output
+    print("\n========== LOAD SUMMARY ==========")
+    print(f"Jumlah data bersih : {len(df)}")
+    print(f"Jumlah kolom       : {len(df.columns)}")
+    print(f"Jumlah kota        : {df['city'].nunique()}")
+    print(f"Missing values     : {df.isnull().sum().sum()}")
+    print(f"Duplikat           : {df.duplicated(subset=['city', 'time']).sum()}")
+    print(f"Agregasi harian    : {len(daily)} baris")
+    print(f"Agregasi bulanan   : {len(monthly)} baris")
+    print(f"Agregasi per kota  : {len(city_summary)} baris")
+    print(f"Lokasi output      : {output_dir}")
+    print("Status             : SUCCESS")
+    print("==================================")
 
     return saved_files
+
+
+# 8. Menjalankan Load secara mandiri
+if __name__ == "__main__":
+    input_path = OUTPUT_DIR / "weather_clean.csv"
+
+    if not input_path.exists():
+        raise FileNotFoundError(
+            f"File hasil transform tidak ditemukan: {input_path}"
+        )
+
+    df_clean = pd.read_csv(input_path)
+
+    load_data(df_clean)
