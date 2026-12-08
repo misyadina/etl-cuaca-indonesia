@@ -1,4 +1,4 @@
 requests
 pandas
 prefect
-pyarrow (anggota 3)
+pyarrow  # anggota 3
