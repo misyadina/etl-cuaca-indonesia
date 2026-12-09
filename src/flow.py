@@ -1,11 +1,12 @@
 from datetime import datetime
+import logging
 from pathlib import Path
 import time
 
 import numpy as np
 import pandas as pd
 import requests
-from prefect import flow, task
+from prefect import flow, get_run_logger, task
 
 BASE_DIR = Path.cwd()
 if BASE_DIR.name == "src":
@@ -13,6 +14,7 @@ if BASE_DIR.name == "src":
 
 RAW_PATH = BASE_DIR / "data" / "raw" / "weather_raw.csv"
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
+LOG_PATH = BASE_DIR / "logs" / "etl_weather.log"
 
 API_URL = "https://archive-api.open-meteo.com/v1/archive"
 
@@ -33,7 +35,52 @@ HOURLY_VARIABLES = [
 ]
 
 
-@task(name="extract-weather-data")
+class ExtractionError(RuntimeError):
+    """Galat saat mengambil atau mem-parsing data dari API / file raw."""
+
+
+class TransformationError(ValueError):
+    """Galat saat membersihkan atau membentuk fitur data."""
+
+
+class DataValidationError(ValueError):
+    """Galat saat data melanggar aturan kualitas atau konsistensi agregasi."""
+
+
+def get_pipeline_logger(log_path: Path = LOG_PATH) -> logging.Logger:
+    logger = logging.getLogger("etl-cuaca-indonesia")
+    logger.setLevel(logging.INFO)
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    resolved = str(log_path.resolve())
+    has_file_handler = any(
+        isinstance(h, logging.FileHandler) and getattr(h, "baseFilename", None) == resolved
+        for h in logger.handlers
+    )
+    if not has_file_handler:
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setLevel(logging.INFO)
+        formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+        fh.setFormatter(formatter)
+        logger.addHandler(fh)
+    return logger
+
+
+def log_both(message: str, level: str = "info", log_path: Path = LOG_PATH) -> None:
+    file_logger = get_pipeline_logger(log_path)
+    getattr(file_logger, level)(message)
+    try:
+        prefect_logger = get_run_logger()
+        getattr(prefect_logger, level)(message)
+    except Exception:
+        pass
+
+
+@task(name="extract-weather-data", retries=3, retry_delay_seconds=5)
 def extract_task(
     cities: dict,
     start_date: str,
@@ -41,13 +88,37 @@ def extract_task(
     timezone: str = "Asia/Jakarta",
     skip_extract: bool = False,
     raw_path: Path = RAW_PATH,
+    timeout: int = 30,
+    log_path: Path = LOG_PATH,
 ) -> pd.DataFrame:
     raw_path = Path(raw_path)
 
     if skip_extract:
-        return pd.read_csv(raw_path)
+        log_both(f"[EXTRACT] skip_extract=True. Membaca cache lokal dari {raw_path}.", log_path=log_path)
+        if not raw_path.exists():
+            raise ExtractionError(f"File raw tidak ditemukan saat skip_extract=True: {raw_path}")
+        try:
+            df_cached = pd.read_csv(raw_path)
+            if df_cached.empty:
+                raise ExtractionError(f"File raw kosong: {raw_path}")
+            log_both(f"[EXTRACT] Berhasil memuat {len(df_cached)} baris dari cache lokal.", log_path=log_path)
+            return df_cached
+        except ExtractionError:
+            raise
+        except Exception as exc:
+            log_both(f"[EXTRACT] Gagal membaca cache lokal {raw_path}: {exc}", level="error", log_path=log_path)
+            raise ExtractionError(f"Gagal membaca file raw {raw_path}: {exc}") from exc
 
+    if not cities:
+        raise ExtractionError("Daftar kota (cities) kosong.")
+
+    log_both(
+        f"[EXTRACT] Memulai ekstraksi {len(cities)} kota ({list(cities.keys())}) "
+        f"rentang {start_date} s/d {end_date} ({timezone}).",
+        log_path=log_path,
+    )
     all_dfs = []
+
     for city, coords in cities.items():
         params = {
             "latitude": coords["latitude"],
@@ -57,20 +128,47 @@ def extract_task(
             "hourly": ",".join(HOURLY_VARIABLES),
             "timezone": timezone,
         }
-        response = requests.get(API_URL, params=params, timeout=30)
-        response.raise_for_status()
-        data = response.json()
+        try:
+            response = requests.get(API_URL, params=params, timeout=timeout)
+            status_code = response.status_code
+            response.raise_for_status()
+            payload = response.json()
 
-        df_city = pd.DataFrame(data["hourly"])
-        df_city["city"] = city
-        df_city["extracted_at"] = datetime.now().isoformat()
-        all_dfs.append(df_city)
-        time.sleep(1)  # jeda agar tidak membebani API
+            if "hourly" not in payload or not isinstance(payload["hourly"], dict):
+                raise ExtractionError(f"Struktur respons API tidak valid untuk kota {city}.")
+
+            df_city = pd.DataFrame(payload["hourly"])
+            if df_city.empty:
+                raise ExtractionError(f"Data hourly kosong untuk kota {city}.")
+
+            df_city["city"] = city
+            df_city["extracted_at"] = datetime.now().isoformat()
+            all_dfs.append(df_city)
+            log_both(
+                f"[EXTRACT] Kota {city}: {len(df_city)} baris berhasil diambil (HTTP {status_code}).",
+                log_path=log_path,
+            )
+            time.sleep(1)
+        except requests.exceptions.Timeout as exc:
+            log_both(f"[EXTRACT] Timeout ({timeout}s) pada kota {city}: {exc}", level="warning", log_path=log_path)
+            raise ExtractionError(f"Timeout API untuk kota {city}") from exc
+        except requests.exceptions.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else "unknown"
+            log_both(f"[EXTRACT] HTTP error ({code}) pada kota {city}: {exc}", level="error", log_path=log_path)
+            raise ExtractionError(f"HTTP error {code} untuk kota {city}") from exc
+        except requests.exceptions.RequestException as exc:
+            log_both(f"[EXTRACT] Galat koneksi jaringan pada kota {city}: {exc}", level="warning", log_path=log_path)
+            raise ExtractionError(f"Galat jaringan untuk kota {city}") from exc
+        except ExtractionError:
+            raise
+        except Exception as exc:
+            log_both(f"[EXTRACT] Galat tak terduga pada kota {city}: {exc}", level="error", log_path=log_path)
+            raise ExtractionError(f"Gagal memproses respons API untuk kota {city}: {exc}") from exc
 
     df_raw = pd.concat(all_dfs, ignore_index=True)
-
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     df_raw.to_csv(raw_path, index=False)
+    log_both(f"[EXTRACT] Selesai. Total {len(df_raw)} baris tersimpan ke {raw_path}.", log_path=log_path)
     return df_raw
 
 
@@ -107,57 +205,70 @@ FINAL_COLUMNS = [
 ]
 
 
-@task(name="transform-weather-data")
-def transform_task(df_raw: pd.DataFrame) -> pd.DataFrame:
-    df = df_raw.copy()
+@task(name="transform-weather-data", retries=1, retry_delay_seconds=2)
+def transform_task(df_raw: pd.DataFrame, log_path: Path = LOG_PATH) -> pd.DataFrame:
+    if df_raw is None or df_raw.empty:
+        raise TransformationError("Data input transform kosong atau None.")
 
-    # Standardisasi nama kolom
-    df.columns = df.columns.str.strip().str.lower().str.replace(" ", "_")
+    initial_rows = len(df_raw)
+    log_both(f"[TRANSFORM] Memulai transformasi {initial_rows} baris data mentah.", log_path=log_path)
 
-    # Konversi tipe data
-    df["time"] = pd.to_datetime(df["time"], errors="coerce")
-    df["extracted_at"] = pd.to_datetime(df["extracted_at"], errors="coerce")
-    for col in NUMERIC_RAW_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    try:
+        df = df_raw.copy()
+        df.columns = df.columns.str.strip().str.lower().str.replace(" ", "_")
+        df["time"] = pd.to_datetime(df["time"], errors="coerce")
+        df["extracted_at"] = pd.to_datetime(df["extracted_at"], errors="coerce")
+        for col in NUMERIC_RAW_COLUMNS:
+            if col not in df.columns:
+                raise TransformationError(f"Kolom mentah wajib {col} tidak ada.")
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # Standardisasi nama kota
-    df["city"] = df["city"].str.strip().str.title()
+        df["city"] = df["city"].astype(str).str.strip().str.title()
+        before_dedup = len(df)
+        df = df.drop_duplicates(subset=["city", "time"]).dropna(subset=["city", "time"])
+        removed_dups = before_dedup - len(df)
 
-    # Hapus duplikat dan baris tanpa kunci (city, time)
-    df = df.drop_duplicates(subset=["city", "time"])
-    df = df.dropna(subset=["city", "time"])
-
-    # Validasi nilai: baris di luar rentang valid dibuang
-    valid = (
-        df["relative_humidity_2m"].between(0, 100)
-        & (df["precipitation"] >= 0)
-        & (df["wind_speed_10m"] >= 0)
-        & df["weather_code"].isin(VALID_WEATHER_CODES)
-    )
-    df = df[valid | df[["relative_humidity_2m", "precipitation",
-                        "wind_speed_10m", "weather_code"]].isna().any(axis=1)]
-
-    # Missing value pada kolom numerik diisi interpolasi per kota,
-    # sisanya dibuang agar lolos validasi tahap Load
-    df = df.sort_values(["city", "time"]).reset_index(drop=True)
-    for col in ["temperature_2m", "relative_humidity_2m",
-                "precipitation", "wind_speed_10m"]:
-        df[col] = df.groupby("city")[col].transform(
-            lambda s: s.interpolate(limit_direction="both")
+        valid = (
+            df["relative_humidity_2m"].between(0, 100)
+            & (df["precipitation"] >= 0)
+            & (df["wind_speed_10m"] >= 0)
+            & df["weather_code"].isin(VALID_WEATHER_CODES)
         )
-    df = df.dropna(subset=NUMERIC_RAW_COLUMNS).reset_index(drop=True)
+        keep_mask = valid | df[["relative_humidity_2m", "precipitation", "wind_speed_10m", "weather_code"]].isna().any(axis=1)
+        out_of_range = int((~keep_mask).sum())
+        df = df[keep_mask]
 
-    # Kolom turunan
-    df["date"] = df["time"].dt.date
-    df["year"] = df["time"].dt.year
-    df["month"] = df["time"].dt.month
-    df["day"] = df["time"].dt.day
-    df["hour"] = df["time"].dt.hour
-    df["day_of_week"] = df["time"].dt.day_name()
-    df["weather_condition"] = df["weather_code"].map(WEATHER_MAPPING)
-    df["is_raining"] = df["precipitation"].gt(0).astype(int)
+        df = df.sort_values(["city", "time"]).reset_index(drop=True)
+        for col in ["temperature_2m", "relative_humidity_2m", "precipitation", "wind_speed_10m"]:
+            df[col] = df.groupby("city")[col].transform(lambda s: s.interpolate(limit_direction="both"))
 
-    return df[FINAL_COLUMNS]
+        before_drop = len(df)
+        df = df.dropna(subset=NUMERIC_RAW_COLUMNS).reset_index(drop=True)
+        dropped_na = before_drop - len(df)
+
+        df["date"] = df["time"].dt.date
+        df["year"] = df["time"].dt.year
+        df["month"] = df["time"].dt.month
+        df["day"] = df["time"].dt.day
+        df["hour"] = df["time"].dt.hour
+        df["day_of_week"] = df["time"].dt.day_name()
+        df["weather_condition"] = df["weather_code"].map(WEATHER_MAPPING)
+        df["is_raining"] = df["precipitation"].gt(0).astype(int)
+
+        if df.empty:
+            raise TransformationError("Seluruh baris terbuang setelah pembersihan.")
+
+        log_both(
+            f"[TRANSFORM] Selesai: {initial_rows} -> {len(df)} baris | "
+            f"duplikat/kunci kosong={removed_dups}, luar rentang={out_of_range}, NaN tersisa={dropped_na}.",
+            log_path=log_path,
+        )
+        return df[FINAL_COLUMNS]
+    except TransformationError:
+        raise
+    except Exception as exc:
+        log_both(f"[TRANSFORM] Galat saat transformasi: {exc}", level="error", log_path=log_path)
+        raise TransformationError(f"Galat transformasi data: {exc}") from exc
 
 
 REQUIRED_COLUMNS = [
@@ -171,31 +282,32 @@ NUMERIC_COLUMNS = [
 ]
 
 
-def validate_output(df):
+def validate_output(df: pd.DataFrame) -> None:
     if df.empty:
-        raise ValueError("Data hasil transform kosong.")
+        raise DataValidationError("Data hasil transform kosong.")
     missing_columns = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing_columns:
-        raise ValueError(f"Kolom tidak ditemukan: {missing_columns}")
+        raise DataValidationError(f"Kolom tidak ditemukan: {missing_columns}")
     if df[REQUIRED_COLUMNS].isnull().any().any():
-        raise ValueError("Masih terdapat missing value pada data.")
+        null_cols = df[REQUIRED_COLUMNS].columns[df[REQUIRED_COLUMNS].isnull().any()].tolist()
+        raise DataValidationError(f"Masih terdapat missing value pada kolom: {null_cols}")
     if df.duplicated(subset=["city", "time"]).any():
-        raise ValueError("Masih terdapat duplikat kota dan waktu.")
+        raise DataValidationError("Masih terdapat duplikat kota dan waktu.")
     if not np.isfinite(df[NUMERIC_COLUMNS].to_numpy(dtype=float)).all():
-        raise ValueError("Terdapat nilai numerik tidak valid.")
+        raise DataValidationError("Terdapat nilai numerik tidak valid.")
     if not df["relative_humidity_2m"].between(0, 100).all():
-        raise ValueError("Nilai kelembapan tidak valid.")
+        raise DataValidationError("Nilai kelembapan tidak valid (di luar 0..100).")
     if (df["precipitation"] < 0).any():
-        raise ValueError("Curah hujan tidak boleh negatif.")
+        raise DataValidationError("Curah hujan tidak boleh negatif.")
     if (df["wind_speed_10m"] < 0).any():
-        raise ValueError("Kecepatan angin tidak boleh negatif.")
+        raise DataValidationError("Kecepatan angin tidak boleh negatif.")
     if not df["is_raining"].isin([0, 1]).all():
-        raise ValueError("Indikator hujan tidak valid.")
+        raise DataValidationError("Indikator hujan tidak valid.")
     if not (df["is_raining"] == df["precipitation"].gt(0).astype(int)).all():
-        raise ValueError("Indikator hujan tidak sesuai dengan curah hujan.")
+        raise DataValidationError("Indikator hujan tidak sesuai dengan curah hujan.")
 
 
-def aggregate_weather(df, group_columns):
+def aggregate_weather(df: pd.DataFrame, group_columns: list) -> pd.DataFrame:
     return df.groupby(group_columns, as_index=False).agg(
         avg_temperature=("temperature_2m", "mean"),
         min_temperature=("temperature_2m", "min"),
@@ -208,57 +320,63 @@ def aggregate_weather(df, group_columns):
     )
 
 
-def validate_aggregation(df, aggregated):
+def validate_aggregation(df: pd.DataFrame, aggregated: pd.DataFrame) -> None:
     if aggregated["total_records"].sum() != len(df):
-        raise ValueError("Jumlah data hasil agregasi tidak sesuai.")
+        raise DataValidationError("Jumlah data hasil agregasi tidak sesuai.")
     if not np.isclose(df["precipitation"].sum(), aggregated["total_precipitation"].sum()):
-        raise ValueError("Total curah hujan hasil agregasi tidak sesuai.")
+        raise DataValidationError("Total curah hujan hasil agregasi tidak sesuai.")
     if aggregated["total_rainy_hours"].sum() != df["is_raining"].sum():
-        raise ValueError("Jumlah jam hujan hasil agregasi tidak sesuai.")
+        raise DataValidationError("Jumlah jam hujan hasil agregasi tidak sesuai.")
     if set(df["city"]) != set(aggregated["city"]):
-        raise ValueError("Terdapat kota yang hilang setelah agregasi.")
+        raise DataValidationError("Terdapat kota yang hilang setelah agregasi.")
 
 
-@task(name="load-weather-data")
-def load_task(df_clean: pd.DataFrame, output_dir: Path = PROCESSED_DIR) -> dict:
-    df = df_clean.copy()
+@task(name="load-weather-data", retries=1, retry_delay_seconds=3)
+def load_task(df_clean: pd.DataFrame, output_dir: Path = PROCESSED_DIR, log_path: Path = LOG_PATH) -> dict:
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    log_both(f"[LOAD] Memulai validasi, agregasi, dan simpan ke {output_dir}.", log_path=log_path)
+    try:
+        df = df_clean.copy()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        df["time"] = pd.to_datetime(df["time"], errors="raise")
+        for col in NUMERIC_COLUMNS:
+            df[col] = pd.to_numeric(df[col], errors="raise")
+        df["date"] = df["time"].dt.date
+        df["year"] = df["time"].dt.year
+        df["month"] = df["time"].dt.month
 
-    df["time"] = pd.to_datetime(df["time"], errors="raise")
-    for col in NUMERIC_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="raise")
-    df["date"] = df["time"].dt.date
-    df["year"] = df["time"].dt.year
-    df["month"] = df["time"].dt.month
+        validate_output(df)
+        log_both("[LOAD] Validasi kualitas data berhasil.", log_path=log_path)
 
-    validate_output(df)
-    df = df.sort_values(["city", "time"]).reset_index(drop=True)
+        df = df.sort_values(["city", "time"]).reset_index(drop=True)
+        daily = aggregate_weather(df, ["city", "date"])
+        monthly = aggregate_weather(df, ["city", "year", "month"])
+        city_summary = aggregate_weather(df, ["city"])
+        for result in (daily, monthly, city_summary):
+            validate_aggregation(df, result)
 
-    daily = aggregate_weather(df, ["city", "date"])
-    monthly = aggregate_weather(df, ["city", "year", "month"])
-    city_summary = aggregate_weather(df, ["city"])
-    for result in (daily, monthly, city_summary):
-        validate_aggregation(df, result)
-
-    outputs = {
-        "weather_clean.csv": df,
-        "weather_daily.csv": daily,
-        "weather_monthly.csv": monthly,
-        "weather_city_summary.csv": city_summary,
-    }
-
-    saved_files = {}
-    for filename, data in outputs.items():
-        path = output_dir / filename
-        data.to_csv(path, index=False)
-
-        saved = pd.read_csv(path)
-        if len(saved) != len(data) or list(saved.columns) != list(data.columns):
-            raise ValueError(f"File {filename} tidak sesuai setelah disimpan.")
-        saved_files[filename] = str(path)
-
-    return saved_files
+        outputs = {
+            "weather_clean.csv": df,
+            "weather_daily.csv": daily,
+            "weather_monthly.csv": monthly,
+            "weather_city_summary.csv": city_summary,
+        }
+        saved_files = {}
+        for filename, data in outputs.items():
+            path = output_dir / filename
+            data.to_csv(path, index=False)
+            saved = pd.read_csv(path)
+            if len(saved) != len(data) or list(saved.columns) != list(data.columns):
+                raise DataValidationError(f"File {filename} tidak sesuai setelah disimpan.")
+            saved_files[filename] = str(path)
+            log_both(f"[LOAD] Tersimpan {filename} ({len(saved)} baris).", log_path=log_path)
+        return saved_files
+    except DataValidationError as exc:
+        log_both(f"[LOAD] Validasi gagal: {exc}", level="error", log_path=log_path)
+        raise
+    except Exception as exc:
+        log_both(f"[LOAD] Galat saat load: {exc}", level="error", log_path=log_path)
+        raise RuntimeError(f"Gagal pada tahap load: {exc}") from exc
 
 
 @flow(name="etl-cuaca-indonesia", log_prints=True)
@@ -268,17 +386,31 @@ def weather_etl_flow(
     end_date: str = "2026-11-30",
     timezone: str = "Asia/Jakarta",
     skip_extract: bool = False,
+    raw_path: Path = RAW_PATH,
+    output_dir: Path = PROCESSED_DIR,
+    log_path: Path = LOG_PATH,
 ):
-    # Dependency: tiap task menunggu hasil task sebelumnya
-    raw = extract_task.submit(cities, start_date, end_date, timezone, skip_extract)
-    clean = transform_task.submit(raw)
-    saved = load_task.submit(clean)
-
-    saved_files = saved.result()
-    print(f"ETL selesai. {len(saved_files)} file tersimpan:")
-    for name, path in saved_files.items():
-        print(f" - {name}: {path}")
-    return saved_files
+    start_ts = time.perf_counter()
+    log_both(f"=== FLOW START: etl-cuaca-indonesia (skip_extract={skip_extract}) ===", log_path=log_path)
+    try:
+        raw = extract_task.submit(cities, start_date, end_date, timezone, skip_extract, raw_path, 30, log_path)
+        clean = transform_task.submit(raw, log_path)
+        saved = load_task.submit(clean, output_dir, log_path)
+        saved_files = saved.result()
+        elapsed = time.perf_counter() - start_ts
+        log_both(f"=== FLOW SUCCESS dalam {elapsed:.2f}s ===", log_path=log_path)
+        print(f"ETL selesai. {len(saved_files)} file tersimpan:")
+        for name, path in saved_files.items():
+            print(f" - {name}: {path}")
+        return saved_files
+    except Exception as exc:
+        elapsed = time.perf_counter() - start_ts
+        log_both(
+            f"=== FLOW FAILED setelah {elapsed:.2f}s | {type(exc).__name__}: {exc} ===",
+            level="critical",
+            log_path=log_path,
+        )
+        raise
 
 
 if __name__ == "__main__":
